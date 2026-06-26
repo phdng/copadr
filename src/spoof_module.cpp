@@ -144,10 +144,12 @@ static jfieldID extraBuildFieldIds[EXTRA_BUILD_COUNT] = { nullptr };
 
 static time_t last_config_mtime = 0;
 static const std::string config_path = "/data/adb/modules/COPG/COPG.json";
-static const char* spoof_file_path = "/data/adb/modules/COPG/cpuinfo_spoof";
-// Per-app CPU model files live here as CPU/cpuinfo_<key>; the legacy root
-// cpuinfo_spoof stays the default (with_cpu without a cpu=<key> tag).
-static const char* cpu_dir_path = "/data/adb/modules/COPG/CPU";
+// Per-app CPU model files live here as CPU/cpuinfo_<key>. The DEFAULT/fallback file
+// (bare legacy `with_cpu` with no cpu=<key> tag, or a missing cpu=<key>) is the
+// Snapdragon 8 Elite profile — was the standalone root `cpuinfo_spoof`, now just
+// CPU/cpuinfo_sd8elite (byte-identical), so the redundant root file is gone.
+static const char* cpu_dir_path   = "/data/adb/modules/COPG/CPU";
+static const char* spoof_file_path = "/data/adb/modules/COPG/CPU/cpuinfo_sd8elite";
 
 static std::unordered_set<std::string> cpu_blacklist;
 // cpu_only: package name → CPU model key (cpu=<key>); empty value = legacy default file.

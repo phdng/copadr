@@ -493,32 +493,59 @@ static void exemptHiddenApi(JNIEnv* env) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+// log + clear any pending JNI exception with its toString() (native log always works,
+// unlike the app's System.out which isn't redirected to logcat yet at specialize time)
+static void carrierExc(JNIEnv* env, const char* where) {
+    if (!env->ExceptionCheck()) return;
+    jthrowable e = env->ExceptionOccurred();
+    env->ExceptionClear();
+    const char* msg = "?";
+    jstring s = nullptr;
+    if (e) {
+        jclass ec = env->GetObjectClass(e);
+        jmethodID ts = env->GetMethodID(ec, "toString", "()Ljava/lang/String;");
+        s = (jstring)env->CallObjectMethod(e, ts);
+        if (s) msg = env->GetStringUTFChars(s, nullptr);
+    }
+    LOGW("[CARRIER] EXC @ %s: %s", where, msg);
+    if (s) env->ReleaseStringUTFChars(s, msg);
+}
+
 static void installCarrierHook(JNIEnv* env) {
     exemptHiddenApi(env);   // must run BEFORE the dex reflects any @hide member
+    LOGI("[CARRIER] exempt done");
 
     jobject bb = env->NewDirectByteBuffer((void*)CARRIER_DEX, (jlong)CARRIER_DEX_LEN);
-    if (!bb) { env->ExceptionClear(); return; }
+    carrierExc(env, "NewDirectByteBuffer");
+    if (!bb) { LOGW("[CARRIER] null ByteBuffer"); return; }
 
     jclass clCls = env->FindClass("java/lang/ClassLoader");
     jmethodID getSys = env->GetStaticMethodID(clCls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
     jobject parent = env->CallStaticObjectMethod(clCls, getSys);
+    carrierExc(env, "getSystemClassLoader");
 
     jclass imdcl = env->FindClass("dalvik/system/InMemoryDexClassLoader");
-    if (!imdcl) { env->ExceptionClear(); return; }
+    carrierExc(env, "FindClass InMemoryDexClassLoader");
+    if (!imdcl) { LOGW("[CARRIER] no InMemoryDexClassLoader"); return; }
     jmethodID ctor = env->GetMethodID(imdcl, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
     jobject loader = env->NewObject(imdcl, ctor, bb, parent);
-    if (env->ExceptionCheck() || !loader) { env->ExceptionClear(); return; }
+    carrierExc(env, "InMemoryDexClassLoader ctor");
+    if (!loader) { LOGW("[CARRIER] null loader"); return; }
 
     jmethodID loadClass = env->GetMethodID(env->GetObjectClass(loader),
                                            "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     jstring cn = env->NewStringUTF("copg.carrier.CarrierHook");
     jclass hook = (jclass)env->CallObjectMethod(loader, loadClass, cn);
-    if (env->ExceptionCheck() || !hook) { env->ExceptionClear(); return; }
+    carrierExc(env, "loadClass CarrierHook");
+    if (!hook) { LOGW("[CARRIER] CarrierHook not loaded"); return; }
+    LOGI("[CARRIER] CarrierHook loaded");
 
     jmethodID install = env->GetStaticMethodID(hook, "install", "()V");
-    if (!install) { env->ExceptionClear(); return; }
+    carrierExc(env, "GetStaticMethodID install");
+    if (!install) { LOGW("[CARRIER] install() not found"); return; }
     env->CallStaticVoidMethod(hook, install);
-    if (env->ExceptionCheck()) env->ExceptionClear();
+    carrierExc(env, "CallStaticVoidMethod install");
+    LOGI("[CARRIER] install() invoked");
 }
 
 class COPGModule : public zygisk::ModuleBase {

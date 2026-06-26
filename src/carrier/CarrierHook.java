@@ -1,3 +1,11 @@
+/*
+ * Copyright 2026 Alireza Parsi — COPG
+ * https://github.com/AlirezaParsi/COPG
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Original work. If you reuse this carrier-spoof technique, retain this notice
+ * and credit the COPG project (Apache-2.0 §4).
+ */
 package copg.carrier;
 
 import java.lang.reflect.Field;
@@ -13,7 +21,12 @@ import java.util.List;
  * SubscriptionInfo's carrier fields in place. All reflection (compiles with no
  * android.jar). Loaded via InMemoryDexClassLoader from the native module AFTER
  * hidden-API exemption; the .so then unloads (dex + proxy stay resident).
- * Debug via System.out (-> logcat tag "System.out", no android.jar needed).
+ *
+ * TIMING: install() runs in Zygote specializeAppProcess — BEFORE the app's
+ * RuntimeInit, so TelephonyFrameworkInitializer.getTelephonyServiceManager() is
+ * still null and resolving the real ISub here NPEs. We therefore install the
+ * proxy with real=null and resolve the real ISub LAZILY on the first invoke()
+ * (which always fires from an app thread, post-init, when the initializer is up).
  */
 public final class CarrierHook implements InvocationHandler {
 
@@ -24,16 +37,45 @@ public final class CarrierHook implements InvocationHandler {
     static final String ISO  = "us";
     static final int    CID  = 1;
 
-    private static void log(String s) { System.out.println("COPGCarrier: " + s); }
+    // android.util.Log works at specialize time (writes the log socket directly);
+    // the app's System.out is NOT yet redirected to logcat this early, so reflect Log.i.
+    private static Method sLogI;
+    static {
+        try {
+            Class<?> L = Class.forName("android.util.Log");
+            sLogI = L.getMethod("i", String.class, String.class);
+        } catch (Throwable ignored) {}
+    }
+    private static void log(String s) {
+        try {
+            if (sLogI != null) { sLogI.invoke(null, "COPGCarrier", s); return; }
+        } catch (Throwable ignored) {}
+        System.out.println("COPGCarrier: " + s);
+    }
 
-    private final Object real;   // real ISub binder proxy
-    private CarrierHook(Object real) { this.real = real; }
+    private volatile Object real;   // real ISub binder, resolved lazily on first call
+    private CarrierHook() {}
 
     @Override
     public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        Object r = real;
+        if (r == null) {
+            r = resolveReal();
+            real = r;
+            log("lazy real ISub = " + r);
+        }
+        if (r == null) {
+            // Nothing to delegate to; let the app see a null-ish result rather than crash.
+            log("no real ISub for " + method.getName());
+            Class<?> rt = method.getReturnType();
+            if (rt == int.class || rt == short.class || rt == byte.class) return 0;
+            if (rt == long.class) return 0L;
+            if (rt == boolean.class) return false;
+            return null;
+        }
         Object result;
         try {
-            result = method.invoke(real, args);
+            result = method.invoke(r, args);
         } catch (InvocationTargetException e) {
             throw e.getCause();
         }
@@ -43,6 +85,36 @@ public final class CarrierHook implements InvocationHandler {
             log("invoke " + method.getName() + " err: " + t);
         }
         return result;
+    }
+
+    /**
+     * Resolve the real ISub binder WITHOUT TelephonyManager.getSubscriptionService()
+     * (which returns our own proxy now, and whose initializer is null at specialize).
+     * Goes straight through TelephonyFrameworkInitializer -> ServiceRegisterer.get().
+     */
+    private static Object resolveReal() {
+        try {
+            Class<?> tfi = Class.forName("android.telephony.TelephonyFrameworkInitializer");
+            Method gtsm = tfi.getMethod("getTelephonyServiceManager");
+            gtsm.setAccessible(true);
+            Object tsm = gtsm.invoke(null);
+            if (tsm == null) { log("TelephonyServiceManager null"); return null; }
+            Method greg = tsm.getClass().getMethod("getSubscriptionServiceRegisterer");
+            greg.setAccessible(true);
+            Object reg = greg.invoke(tsm);
+            if (reg == null) { log("Registerer null"); return null; }
+            Method get = reg.getClass().getMethod("get");
+            get.setAccessible(true);
+            Object binder = get.invoke(reg);   // IBinder
+            if (binder == null) { log("isub binder null"); return null; }
+            Class<?> ibinder = Class.forName("android.os.IBinder");
+            Class<?> stub = Class.forName("com.android.internal.telephony.ISub$Stub");
+            Method asI = stub.getMethod("asInterface", ibinder);
+            return asI.invoke(null, binder);
+        } catch (Throwable t) {
+            log("resolveReal err: " + t);
+            return null;
+        }
     }
 
     private static void rewrite(Object o, String from) {
@@ -85,17 +157,12 @@ public final class CarrierHook implements InvocationHandler {
         try {
             log("install start");
             Class<?> tm = Class.forName("android.telephony.TelephonyManager");
+            // Force the cached path so getSubscriptionService() returns sISub (our proxy).
             try {
                 Field ce = tm.getDeclaredField("sServiceHandleCacheEnabled");
                 ce.setAccessible(true);
                 ce.setBoolean(null, true);
             } catch (Throwable t) { log("cacheEnable err: " + t); }
-
-            Method g = tm.getDeclaredMethod("getSubscriptionService");
-            g.setAccessible(true);
-            Object real = g.invoke(null);
-            log("real ISub = " + real);
-            if (real == null) { log("no ISub"); return; }
 
             Field f = tm.getDeclaredField("sISub");
             f.setAccessible(true);
@@ -106,11 +173,14 @@ public final class CarrierHook implements InvocationHandler {
             Object proxy = Proxy.newProxyInstance(
                     CarrierHook.class.getClassLoader(),
                     new Class<?>[]{ isub },
-                    new CarrierHook(real));
+                    new CarrierHook());   // real resolved lazily on first call
             f.set(null, proxy);
-            log("sISub swapped -> proxy OK");
+            log("sISub swapped -> lazy proxy OK");
         } catch (Throwable t) {
-            log("install err: " + t);
+            Throwable c = (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+            log("install err: " + t + " | cause: " + c);
+            StackTraceElement[] st = c.getStackTrace();
+            for (int i = 0; i < st.length && i < 6; i++) log("  at " + st[i]);
         }
     }
 }

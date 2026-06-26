@@ -85,7 +85,7 @@ struct DeviceInfo {
     bool should_spoof_sdk_int = false;
     std::string serial;                       // Build.SERIAL spoof (optional, per device profile)
     bool should_spoof_serial = false;
-    std::string android_id;                   // Settings.Secure ANDROID_ID spoof (optional, per device profile)
+    std::string android_id;                   // Settings.Secure ANDROID_ID SEED (optional); deriveAndroidId() makes it per-app
     bool should_spoof_android_id = false;
     // Optional extra Build.* / Build$VERSION.* string fields (BOARD, HARDWARE,
     // DISPLAY, ID, BOOTLOADER, TAGS, TYPE, SOC_MANUFACTURER, SOC_MODEL, plus the
@@ -101,6 +101,8 @@ struct PackageFlags {
     bool needs_cpu_mount = false;    // with_cpu
     bool needs_cpu_unmount = false;  // blocked
     bool needs_cow = false;          // cow → stealth COW prop spoof
+    bool needs_android_id = false;   // aid → per-app ANDROID_ID forge (needs a profile seed)
+    std::string cpu_model;           // cpu=<key> → which CPU/cpuinfo_<key> to mount (empty = legacy default)
 };
 
 static DeviceInfo current_info;
@@ -143,9 +145,13 @@ static jfieldID extraBuildFieldIds[EXTRA_BUILD_COUNT] = { nullptr };
 static time_t last_config_mtime = 0;
 static const std::string config_path = "/data/adb/modules/COPG/COPG.json";
 static const char* spoof_file_path = "/data/adb/modules/COPG/cpuinfo_spoof";
+// Per-app CPU model files live here as CPU/cpuinfo_<key>; the legacy root
+// cpuinfo_spoof stays the default (with_cpu without a cpu=<key> tag).
+static const char* cpu_dir_path = "/data/adb/modules/COPG/CPU";
 
 static std::unordered_set<std::string> cpu_blacklist;
-static std::unordered_set<std::string> cpu_only_packages;
+// cpu_only: package name → CPU model key (cpu=<key>); empty value = legacy default file.
+static std::unordered_map<std::string, std::string> cpu_only_packages;
 
 struct JniString {
     JNIEnv* env;
@@ -199,16 +205,36 @@ static void companion(int fd) {
         buffer[bytes] = '\0';
         std::string command = buffer;
         
-        if (command == "unmount_spoof" || command == "mount_spoof") {
+        bool is_unmount = (command == "unmount_spoof");
+        bool is_mount   = (command == "mount_spoof" || command.rfind("mount_spoof:", 0) == 0);
+        if (is_unmount || is_mount) {
             int result = -1;
-            if (command == "unmount_spoof") {
+            if (is_unmount) {
                 result = system("/system/bin/umount /proc/cpuinfo 2>/dev/null");
                 COMPANION_LOG("CPU unmount");
             } else {
-                if (access(spoof_file_path, F_OK) == 0) {
+                // Resolve which cpuinfo to mount. "mount_spoof" → legacy default;
+                // "mount_spoof:<key>" → CPU/cpuinfo_<key>. The key comes from the
+                // untrusted config, so it is sanitized to [A-Za-z0-9_] (no '/',
+                // no '..') before building the path; an invalid/missing file
+                // silently falls back to the legacy default.
+                std::string path = spoof_file_path;
+                if (command.size() > 12) {                 // strlen("mount_spoof:")
+                    std::string key = command.substr(12);
+                    bool ok = !key.empty();
+                    for (char c : key) {
+                        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                              (c >= 'A' && c <= 'Z') || c == '_')) { ok = false; break; }
+                    }
+                    if (ok) {
+                        std::string cand = std::string(cpu_dir_path) + "/cpuinfo_" + key;
+                        if (access(cand.c_str(), F_OK) == 0) path = cand;
+                    }
+                }
+                if (access(path.c_str(), F_OK) == 0) {
                     system("/system/bin/umount /proc/cpuinfo 2>/dev/null");
                     char mount_cmd[512];
-                    snprintf(mount_cmd, sizeof(mount_cmd), "/system/bin/mount --bind %s /proc/cpuinfo", spoof_file_path);
+                    snprintf(mount_cmd, sizeof(mount_cmd), "/system/bin/mount --bind %s /proc/cpuinfo", path.c_str());
                     result = system(mount_cmd);
                     COMPANION_LOG("CPU mount");
                 }
@@ -245,8 +271,35 @@ static void companion(int fd) {
 // Build.* field), the module can DLCLOSE immediately — no resident thread, no
 // mapped .so at anti-cheat scan time. Layout verified against an Android 15
 // (AOSPA) framework.jar; falls back to the real value if any class/field/ctor
-// doesn't resolve (older/newer ART). Value is per-device: COPG.json's
-// PACKAGES_<KEY>_DEVICE.ANDROID_ID, applied to every app on that profile.
+// doesn't resolve (older/newer ART). The value is PER-APP: COPG.json's
+// PACKAGES_<KEY>_DEVICE.ANDROID_ID is a SEED, and deriveAndroidId() mixes it with
+// the app's base package so every app on the profile gets a distinct id (see below).
+
+// Derive a per-app ANDROID_ID from the device profile's seed + the app's base
+// package. ANDROID_ID on Android 8+ is scoped per app-signing-key: two different
+// apps on the SAME real device read DIFFERENT ids. A single shared fake across
+// every app on a profile is therefore detectable by any backend that correlates
+// ids across apps (a shared anti-cheat / analytics SDK). So instead of applying the
+// seed verbatim we mix seed+":"+package into a stable 64-bit value (FNV-1a 64 +
+// splitmix64 avalanche) and emit 16 lowercase hex — distinct per package, identical
+// across reboots (no RNG), and shared by an app's main + :proc children (both pass
+// base_package). Empty seed -> caller skips the spoof entirely.
+static std::string deriveAndroidId(const std::string& seed, const std::string& package) {
+    std::string in = seed;
+    in.push_back(':');
+    in += package;
+    unsigned long long h = 14695981039346656037ULL;     // FNV-1a 64 offset basis
+    for (unsigned char c : in) { h ^= c; h *= 1099511628211ULL; }
+    // splitmix64 finalizer — avalanche so seed+pkg pairs scatter across the range
+    h += 0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h =  h ^ (h >> 31);
+    char buf[17];
+    snprintf(buf, sizeof(buf), "%016llx", h);
+    return std::string(buf, 16);
+}
+
 static void forgeAndroidId(JNIEnv* env, const char* fakeId) {
     if (!fakeId || !*fakeId) return;
     auto clr = [&]{ if (env->ExceptionCheck()) env->ExceptionClear(); };
@@ -347,8 +400,11 @@ static void forgeAndroidId(JNIEnv* env, const char* fakeId) {
 // overwrite the value inline, then DLCLOSE. Covers BOTH __system_property_get
 // and __system_property_read_callback (same data). prop_info (short props):
 //   atomic_uint32 serial; char value[PROP_VALUE_MAX]; char name[];
-// Only EXISTING short props, value len <= PROP_VALUE_MAX-1. Layout is stable
-// bionic; fails-safe (logs + keeps real value) if a prop is missing/long.
+// Only EXISTING short props, value len <= PROP_VALUE_MAX-1. LONG props (bionic
+// kLongFlag = 1<<16, Android 12+) store an offset in value[] instead of the value —
+// editing them inline corrupts that offset and crashes readers, so they are detected
+// and skipped. Layout is stable bionic; fails-safe (logs + keeps real value) if a prop
+// is missing/long.
 static std::vector<std::pair<uintptr_t, uintptr_t>> g_priv_prop_ranges;
 
 static bool ensurePropAreaPrivate(const void* addr) {
@@ -387,6 +443,15 @@ static void forgeProp(const char* name, const char* val) {
     volatile uint32_t* serial = (volatile uint32_t*)cpi;
     char* value = (char*)cpi + sizeof(uint32_t);
     uint32_t old = *serial;
+    // LONG property (bionic kLongFlag = 1<<16, Android 12+): the value is NOT inline —
+    // prop_info.value[] holds a uint32_t offset to the real value elsewhere in the prop
+    // area. Overwriting it inline (below) clobbers that offset, and since we keep the
+    // low 24 bits (incl. kLongFlag) bionic still treats it as long → reads area+offset →
+    // strlen() walks a garbage pointer → SIGSEGV in SystemProperties::Read. Can't edit a
+    // long prop in place; skip it (fail-safe: real value stays, Build.* JNI field still
+    // spoofs the Java side). The earlier len>=PROP_VALUE_MAX guard only checks the NEW
+    // value — this guards the EXISTING prop being long.
+    if (old & 0x00010000u) { LOGW("[PROP] %s: long property, skip (inline edit unsafe)", name); return; }
     *serial = old | 1;                                   // mark dirty (readers retry)
     __sync_synchronize();
     memcpy(value, val, len); value[len] = '\0';
@@ -478,7 +543,8 @@ public:
 
             // Check blacklist and cpu_only
             bool is_blacklisted = (cpu_blacklist.find(base_package) != cpu_blacklist.end());
-            bool is_cpu_only = (cpu_only_packages.find(base_package) != cpu_only_packages.end());
+            auto cpu_only_it = cpu_only_packages.find(base_package);
+            bool is_cpu_only = (cpu_only_it != cpu_only_packages.end());
 
             if (is_blacklisted) {
                 found_in_config = true;
@@ -488,6 +554,7 @@ public:
             if (is_cpu_only && !found_in_config) {
                 found_in_config = true;
                 flags.needs_cpu_mount = true;
+                flags.cpu_model = cpu_only_it->second;   // cpu=<key> from the cpu_only entry
             }
 
             // ✅ If not found in config at all, close immediately
@@ -502,8 +569,17 @@ public:
                 ensureBuildClass();
                 spoofDevice(current_info);
                 // ANDROID_ID is forged in postAppSpecialize (the MemoryIntArray
-                // wants the app's uid / SELinux domain); just flag it here.
-                do_android_id = current_info.should_spoof_android_id;
+                // wants the app's uid / SELinux domain); just flag it here. Opt-in
+                // per app: forge only when this package carries the 'aid' tag AND the
+                // profile has a seed. Derive the PER-APP id now (seed + base package)
+                // while base_package is in scope, and stash it in current_info
+                // (persists pre->post) so post forges a distinct value for this
+                // package, not the shared seed.
+                do_android_id = flags.needs_android_id && current_info.should_spoof_android_id;
+                if (do_android_id) {
+                    current_info.android_id = deriveAndroidId(current_info.android_id, base_package);
+                    PKG_LOG("  derived per-app ANDROID_ID: %s", current_info.android_id.c_str());
+                }
 
                 // `cow` tag → stealth COW prop spoof. The device props are forged
                 // (below, still in pre) into a per-process copy-on-write view of
@@ -518,7 +594,9 @@ public:
             if (flags.needs_cpu_unmount) {
                 executeCompanionCommand("unmount_spoof");
             } else if (flags.needs_cpu_mount) {
-                executeCompanionCommand("mount_spoof");
+                executeCompanionCommand(flags.cpu_model.empty()
+                    ? std::string("mount_spoof")
+                    : ("mount_spoof:" + flags.cpu_model));
             }
         }
 
@@ -617,13 +695,26 @@ private:
         // package in a device list, so each of those apps issued a global
         // `umount /proc/cpuinfo` that raced the with_cpu mounts (~50% clobber).
         // Opt-in kills that race: an untagged app never touches the mount.
-        if (tags.find("with_cpu") != tags.end()) {
+        // 'cpu=<key>' is the canonical CPU-spoof tag: it BOTH enables the mount AND
+        // picks the profile (CPU/cpuinfo_<key>). Bare legacy 'with_cpu' (no key) still
+        // means "mount the default file" for back-compat with old configs.
+        bool want_mount = (tags.find("with_cpu") != tags.end());
+        for (const auto& t : tags) {
+            if (t.rfind("cpu=", 0) == 0) { flags.cpu_model = t.substr(4); want_mount = true; break; }
+        }
+        if (want_mount) {
             flags.needs_cpu_mount = true;
         } else if (tags.find("blocked") != tags.end()) {
             flags.needs_cpu_unmount = true;
         }
         if (tags.find("cow") != tags.end()) {
             flags.needs_cow = true;
+        }
+        // 'aid' → opt this app into the ANDROID_ID forge. It only fires if the
+        // matched device profile actually carries an ANDROID_ID seed (gated at the
+        // call site); without the tag, an app on the profile gets NO id spoof.
+        if (tags.find("aid") != tags.end()) {
+            flags.needs_android_id = true;
         }
 
         return flags;
@@ -712,12 +803,15 @@ private:
                     for (const auto& pkg : cpu_spoof_config["blacklist"]) cpu_blacklist.insert(pkg.get<std::string>());
                 }
                 if (cpu_spoof_config.contains("cpu_only_packages")) {
-                    // entries may carry controller tweak tags (dnd/dab/kso/nolog) — strip them;
-                    // we only need the clean package name for cpu-only matching.
+                    // entries may carry controller tweak tags (dnd/dab/kso/nolog) — ignored
+                    // here — plus an optional cpu=<key> picking the CPU profile to mount.
                     for (const auto& pkg : cpu_spoof_config["cpu_only_packages"]) {
                         auto [name, tags] = parsePackageWithTags(pkg.get<std::string>());
-                        (void)tags;
-                        cpu_only_packages.insert(name);
+                        std::string model;
+                        for (const auto& t : tags) {
+                            if (t.rfind("cpu=", 0) == 0) { model = t.substr(4); break; }
+                        }
+                        cpu_only_packages[name] = model;
                     }
                 }
             }

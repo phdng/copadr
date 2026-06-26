@@ -5,15 +5,15 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Reference (non-stealth) carrier spoof for the SubscriptionInfo/binder path.
- * Swaps TelephonyManager.sISub with a Proxy that rebuilds every returned
- * SubscriptionInfo via its Builder with fake carrier fields. All reflection,
- * so it compiles with no android.jar. Loaded via InMemoryDexClassLoader from
- * the native module, then the .so unloads (the dex + proxy stay resident).
+ * Swaps TelephonyManager.sISub with a Proxy that mutates every returned
+ * SubscriptionInfo's carrier fields in place. All reflection (compiles with no
+ * android.jar). Loaded via InMemoryDexClassLoader from the native module AFTER
+ * hidden-API exemption; the .so then unloads (dex + proxy stay resident).
+ * Debug via System.out (-> logcat tag "System.out", no android.jar needed).
  */
 public final class CarrierHook implements InvocationHandler {
 
@@ -23,6 +23,8 @@ public final class CarrierHook implements InvocationHandler {
     static final String MNC  = "260";
     static final String ISO  = "us";
     static final int    CID  = 1;
+
+    private static void log(String s) { System.out.println("COPGCarrier: " + s); }
 
     private final Object real;   // real ISub binder proxy
     private CarrierHook(Object real) { this.real = real; }
@@ -36,71 +38,79 @@ public final class CarrierHook implements InvocationHandler {
             throw e.getCause();
         }
         try {
-            return rewrite(result);
+            rewrite(result, method.getName());
         } catch (Throwable t) {
-            return result;
+            log("invoke " + method.getName() + " err: " + t);
         }
+        return result;
     }
 
-    @SuppressWarnings("unchecked")
-    private static Object rewrite(Object o) throws Exception {
-        if (o == null) return null;
+    private static void rewrite(Object o, String from) {
+        if (o == null) return;
         if (o instanceof List) {
-            List<Object> in = (List<Object>) o;
-            List<Object> out = new ArrayList<Object>(in.size());
-            for (Object e : in) out.add(fake(e));
-            return out;
+            for (Object e : (List<?>) o) fake(e, from);
+        } else {
+            fake(o, from);
         }
-        return fake(o);
     }
 
-    private static Object fake(Object o) {
+    private static void fake(Object o, String from) {
+        if (o == null || !"android.telephony.SubscriptionInfo".equals(o.getClass().getName())) return;
+        log("faking SubscriptionInfo from " + from);
+        setObj(o, "mCarrierName", NAME);
+        setObj(o, "mDisplayName", NAME);
+        setObj(o, "mMcc", MCC);
+        setObj(o, "mMnc", MNC);
+        setObj(o, "mCountryIso", ISO);
+        setInt(o, "mCarrierId", CID);
+    }
+
+    private static void setObj(Object o, String name, Object v) {
         try {
-            if (o == null || !"android.telephony.SubscriptionInfo".equals(o.getClass().getName()))
-                return o;
-            Class<?> si = o.getClass();
-            Class<?> b = Class.forName("android.telephony.SubscriptionInfo$Builder");
-            Object bld = b.getConstructor(si).newInstance(o);
-            call(b, bld, "setCarrierName", CharSequence.class, NAME);
-            call(b, bld, "setDisplayName", CharSequence.class, NAME);
-            call(b, bld, "setMcc", String.class, MCC);
-            call(b, bld, "setMnc", String.class, MNC);
-            call(b, bld, "setCountryIso", String.class, ISO);
-            callInt(b, bld, "setCarrierId", CID);
-            return b.getMethod("build").invoke(bld);
-        } catch (Throwable t) {
-            return o;
-        }
+            Field f = o.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(o, v);
+        } catch (Throwable t) { log("setObj " + name + " err: " + t); }
+    }
+    private static void setInt(Object o, String name, int v) {
+        try {
+            Field f = o.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            f.setInt(o, v);
+        } catch (Throwable t) { log("setInt " + name + " err: " + t); }
     }
 
-    private static void call(Class<?> b, Object bld, String m, Class<?> t, Object v) {
-        try { b.getMethod(m, t).invoke(bld, v); } catch (Throwable ignored) {}
-    }
-    private static void callInt(Class<?> b, Object bld, String m, int v) {
-        try { b.getMethod(m, int.class).invoke(bld, Integer.valueOf(v)); } catch (Throwable ignored) {}
-    }
-
-    /** Entry point called from native (JNI). */
+    /** Entry point called from native (JNI) after hidden-API exemption. */
     public static void install() {
         try {
+            log("install start");
             Class<?> tm = Class.forName("android.telephony.TelephonyManager");
-            Field ce = tm.getDeclaredField("sServiceHandleCacheEnabled");
-            ce.setAccessible(true);
-            ce.setBoolean(null, true);
+            try {
+                Field ce = tm.getDeclaredField("sServiceHandleCacheEnabled");
+                ce.setAccessible(true);
+                ce.setBoolean(null, true);
+            } catch (Throwable t) { log("cacheEnable err: " + t); }
+
             Method g = tm.getDeclaredMethod("getSubscriptionService");
             g.setAccessible(true);
             Object real = g.invoke(null);
-            if (real == null) return;
+            log("real ISub = " + real);
+            if (real == null) { log("no ISub"); return; }
+
             Field f = tm.getDeclaredField("sISub");
             f.setAccessible(true);
             Object cur = f.get(null);
-            if (cur != null && Proxy.isProxyClass(cur.getClass())) return;  // already hooked
+            if (cur != null && Proxy.isProxyClass(cur.getClass())) { log("already proxy"); return; }
+
             Class<?> isub = Class.forName("com.android.internal.telephony.ISub");
             Object proxy = Proxy.newProxyInstance(
                     CarrierHook.class.getClassLoader(),
                     new Class<?>[]{ isub },
                     new CarrierHook(real));
             f.set(null, proxy);
-        } catch (Throwable ignored) {}
+            log("sISub swapped -> proxy OK");
+        } catch (Throwable t) {
+            log("install err: " + t);
+        }
     }
 }

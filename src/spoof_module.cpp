@@ -18,6 +18,7 @@
 #include <string>
 #include <zygisk.hpp>
 #include "json.hpp"
+#include "carrier_dex.h"
 #include <fstream>
 #include <unordered_map>
 #include <dlfcn.h>
@@ -465,6 +466,42 @@ static void forgeProp(const char* name, const char* val) {
     LOGI("[PROP] %s -> '%s' (read-back '%s')", name, val, rb);
 }
 
+// ─────────────────────────────────────────
+// SIM carrier — SubscriptionInfo/binder path (RESIDENT, non-stealth, reference)
+// ─────────────────────────────────────────
+// getActiveSubscriptionInfoList() is a DIRECT ISub binder call with NO in-process
+// cache (verified on A16), so there's nothing to plant-and-unload like ANDROID_ID.
+// We load an embedded CarrierHook dex via InMemoryDexClassLoader and call
+// CarrierHook.install(), which swaps TelephonyManager.sISub for a java.lang.reflect
+// .Proxy that rebuilds every returned SubscriptionInfo (Builder copy) with fake
+// carrier fields. The dex + proxy stay resident; only our .so unloads after. Use
+// only where detection doesn't matter (NOT anti-cheat games).
+static void installCarrierHook(JNIEnv* env) {
+    jobject bb = env->NewDirectByteBuffer((void*)CARRIER_DEX, (jlong)CARRIER_DEX_LEN);
+    if (!bb) { env->ExceptionClear(); return; }
+
+    jclass clCls = env->FindClass("java/lang/ClassLoader");
+    jmethodID getSys = env->GetStaticMethodID(clCls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject parent = env->CallStaticObjectMethod(clCls, getSys);
+
+    jclass imdcl = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    if (!imdcl) { env->ExceptionClear(); return; }
+    jmethodID ctor = env->GetMethodID(imdcl, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+    jobject loader = env->NewObject(imdcl, ctor, bb, parent);
+    if (env->ExceptionCheck() || !loader) { env->ExceptionClear(); return; }
+
+    jmethodID loadClass = env->GetMethodID(env->GetObjectClass(loader),
+                                           "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jstring cn = env->NewStringUTF("copg.carrier.CarrierHook");
+    jclass hook = (jclass)env->CallObjectMethod(loader, loadClass, cn);
+    if (env->ExceptionCheck() || !hook) { env->ExceptionClear(); return; }
+
+    jmethodID install = env->GetStaticMethodID(hook, "install", "()V");
+    if (!install) { env->ExceptionClear(); return; }
+    env->CallStaticVoidMethod(hook, install);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
 class COPGModule : public zygisk::ModuleBase {
 public:
     void onLoad(zygisk::Api* api, JNIEnv* env) override {
@@ -510,35 +547,35 @@ public:
             PKG_LOG("  child process -> matching base package: %s", base_package.c_str());
         }
 
-        // ─── SIM CARRIER SPOOF TEST (simcard branch, no UX yet) ───
-        // Probe whether carrier readouts are system-property-backed + read IN the
-        // app's process (so the existing COW path can fake them with zero residency).
-        // TelephonyManager.getNetworkOperatorName()/getSimOperator*() ← gsm.operator.*
-        // / gsm.sim.operator.* via TelephonyProperties.SystemProperties.get. Hardcoded
-        // T-Mobile US for two device-info probe apps; forge the props per-process
-        // (COW, like the cow tag) then DLCLOSE. The gsm.* prop_info lives in the
-        // radio_prop context file under /dev/__properties__ — ensurePropAreaPrivate
-        // matches any prop-area mapping, so the same forge works.
-        // Device props are dual-SIM, comma-joined (e.g. "Irancell,RighTel" /
-        // "43235,43220"). Mirror that shape so per-slot parsers read the fake on
-        // BOTH slots — single value would only fix the legacy phoneId 0 getter.
+        do_android_id  = false;
+        do_prop_cow    = false;
+        do_carrier_hook = false;
+
+        // ─── SIM CARRIER SPOOF — full coverage TEST (simcard branch, no UX yet) ───
+        // Two device-info probe apps, hardcoded T-Mobile US. Covers BOTH carrier
+        // read paths:
+        //   1. Legacy TelephonyManager.get{Network,Sim}Operator*() ← gsm.operator.* /
+        //      gsm.sim.operator.* props, read in-process → COW forge HERE (pre), like
+        //      the `cow` tag. Props are dual-SIM comma-joined (e.g. "Irancell,RighTel"
+        //      / "43235,43220"), so mirror the per-slot shape.
+        //   2. SubscriptionManager.getActiveSubscriptionInfoList() → SubscriptionInfo
+        //      getters = DIRECT ISub binder (no in-process cache on A16) → can't COW.
+        //      Flag it for a RESIDENT proxy hook in postAppSpecialize (needs the app
+        //      classloader/uid). This path is non-stealth by nature — reference only.
         static const char* CARRIER_TEST_PKGS[] = { "flar2.devcheck", "com.liuzh.deviceinfo" };
         for (const char* tp : CARRIER_TEST_PKGS) {
             if (base_package == tp) {
-                PKG_LOG("[CARRIER-TEST] %s -> T-Mobile US (310260)", base_package.c_str());
+                PKG_LOG("[CARRIER-TEST] %s -> T-Mobile US (310/260)", base_package.c_str());
                 forgeProp("gsm.operator.alpha",          "T-Mobile,T-Mobile");
                 forgeProp("gsm.operator.numeric",        "310260,310260");
                 forgeProp("gsm.operator.iso-country",    "us,us");
                 forgeProp("gsm.sim.operator.alpha",      "T-Mobile,T-Mobile");
                 forgeProp("gsm.sim.operator.numeric",    "310260,310260");
                 forgeProp("gsm.sim.operator.iso-country","us,us");
-                api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-                return;
+                do_carrier_hook = true;        // ISub proxy installed in post, then unload
+                return;                        // skip device-spoof flow; DON'T DLCLOSE (post needs us)
             }
         }
-
-        do_android_id = false;
-        do_prop_cow   = false;
 
         // Reset build class for forked process
         buildClass = nullptr;
@@ -655,6 +692,13 @@ public:
             LOGI("[AID] done, unloading module");
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
+        // simcard test: install the resident ISub proxy here (post = app uid/CL ready),
+        // then unload. Covers the SubscriptionInfo/binder carrier path.
+        if (do_carrier_hook) {
+            installCarrierHook(env);
+            LOGI("[CARRIER] ISub proxy installed, unloading module");
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+        }
     }
 
 private:
@@ -662,6 +706,7 @@ private:
     JNIEnv* env;
     bool do_android_id = false;
     bool do_prop_cow = false;    // cow tag → stealth COW prop spoof
+    bool do_carrier_hook = false; // simcard test → resident ISub proxy (SubscriptionInfo path)
     std::unordered_map<std::string, std::string> prop_cow_map;
     // ✅ CORRECT STRUCTURE: DeviceInfo + map of package_name -> PackageFlags
     std::vector<std::pair<DeviceInfo, std::unordered_map<std::string, PackageFlags>>> device_packages;

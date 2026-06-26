@@ -476,7 +476,26 @@ static void forgeProp(const char* name, const char* val) {
 // .Proxy that rebuilds every returned SubscriptionInfo (Builder copy) with fake
 // carrier fields. The dex + proxy stay resident; only our .so unloads after. Use
 // only where detection doesn't matter (NOT anti-cheat games).
+// Whitelist all hidden (@hide / non-SDK) APIs for this process so the untrusted
+// CarrierHook dex can reflect SubscriptionInfo$Builder / TelephonyManager.sISub.
+// Called from native (no Java caller on the stack → this JNI access is itself
+// exempt). "L" matches every class signature → exempts everything (LSPosed trick).
+static void exemptHiddenApi(JNIEnv* env) {
+    jclass vmr = env->FindClass("dalvik/system/VMRuntime");
+    if (!vmr) { env->ExceptionClear(); return; }
+    jmethodID getRuntime = env->GetStaticMethodID(vmr, "getRuntime", "()Ldalvik/system/VMRuntime;");
+    jmethodID setExempt  = env->GetMethodID(vmr, "setHiddenApiExemptions", "([Ljava/lang/String;)V");
+    if (!getRuntime || !setExempt) { env->ExceptionClear(); return; }
+    jobject runtime = env->CallStaticObjectMethod(vmr, getRuntime);
+    jclass strCls = env->FindClass("java/lang/String");
+    jobjectArray arr = env->NewObjectArray(1, strCls, env->NewStringUTF("L"));
+    env->CallVoidMethod(runtime, setExempt, arr);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
 static void installCarrierHook(JNIEnv* env) {
+    exemptHiddenApi(env);   // must run BEFORE the dex reflects any @hide member
+
     jobject bb = env->NewDirectByteBuffer((void*)CARRIER_DEX, (jlong)CARRIER_DEX_LEN);
     if (!bb) { env->ExceptionClear(); return; }
 

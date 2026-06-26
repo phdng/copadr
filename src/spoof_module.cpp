@@ -519,16 +519,19 @@ public:
         // (COW, like the cow tag) then DLCLOSE. The gsm.* prop_info lives in the
         // radio_prop context file under /dev/__properties__ — ensurePropAreaPrivate
         // matches any prop-area mapping, so the same forge works.
+        // Device props are dual-SIM, comma-joined (e.g. "Irancell,RighTel" /
+        // "43235,43220"). Mirror that shape so per-slot parsers read the fake on
+        // BOTH slots — single value would only fix the legacy phoneId 0 getter.
         static const char* CARRIER_TEST_PKGS[] = { "flar2.devcheck", "com.liuzh.deviceinfo" };
         for (const char* tp : CARRIER_TEST_PKGS) {
             if (base_package == tp) {
                 PKG_LOG("[CARRIER-TEST] %s -> T-Mobile US (310260)", base_package.c_str());
-                forgeProp("gsm.operator.alpha",          "T-Mobile");
-                forgeProp("gsm.operator.numeric",        "310260");
-                forgeProp("gsm.operator.iso-country",    "us");
-                forgeProp("gsm.sim.operator.alpha",      "T-Mobile");
-                forgeProp("gsm.sim.operator.numeric",    "310260");
-                forgeProp("gsm.sim.operator.iso-country","us");
+                forgeProp("gsm.operator.alpha",          "T-Mobile,T-Mobile");
+                forgeProp("gsm.operator.numeric",        "310260,310260");
+                forgeProp("gsm.operator.iso-country",    "us,us");
+                forgeProp("gsm.sim.operator.alpha",      "T-Mobile,T-Mobile");
+                forgeProp("gsm.sim.operator.numeric",    "310260,310260");
+                forgeProp("gsm.sim.operator.iso-country","us,us");
                 api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
                 return;
             }

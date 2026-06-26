@@ -510,6 +510,30 @@ public:
             PKG_LOG("  child process -> matching base package: %s", base_package.c_str());
         }
 
+        // ─── SIM CARRIER SPOOF TEST (simcard branch, no UX yet) ───
+        // Probe whether carrier readouts are system-property-backed + read IN the
+        // app's process (so the existing COW path can fake them with zero residency).
+        // TelephonyManager.getNetworkOperatorName()/getSimOperator*() ← gsm.operator.*
+        // / gsm.sim.operator.* via TelephonyProperties.SystemProperties.get. Hardcoded
+        // T-Mobile US for two device-info probe apps; forge the props per-process
+        // (COW, like the cow tag) then DLCLOSE. The gsm.* prop_info lives in the
+        // radio_prop context file under /dev/__properties__ — ensurePropAreaPrivate
+        // matches any prop-area mapping, so the same forge works.
+        static const char* CARRIER_TEST_PKGS[] = { "flar2.devcheck", "com.liuzh.deviceinfo" };
+        for (const char* tp : CARRIER_TEST_PKGS) {
+            if (base_package == tp) {
+                PKG_LOG("[CARRIER-TEST] %s -> T-Mobile US (310260)", base_package.c_str());
+                forgeProp("gsm.operator.alpha",          "T-Mobile");
+                forgeProp("gsm.operator.numeric",        "310260");
+                forgeProp("gsm.operator.iso-country",    "us");
+                forgeProp("gsm.sim.operator.alpha",      "T-Mobile");
+                forgeProp("gsm.sim.operator.numeric",    "310260");
+                forgeProp("gsm.sim.operator.iso-country","us");
+                api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+                return;
+            }
+        }
+
         do_android_id = false;
         do_prop_cow   = false;
 
